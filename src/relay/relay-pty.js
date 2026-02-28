@@ -1,8 +1,13 @@
 #!/usr/bin/env node
 
 /**
- * relay-pty.js - Fixed version
- * Uses node-imap instead of ImapFlow to resolve Feishu email compatibility issues
+ * relay-pty.js
+ * Uses node-imap to monitor email and inject commands into Claude Code.
+ *
+ * Injection priority:
+ *   1. PTY bridge  — if bridge-client.js is connected (cross-platform, no tmux needed)
+ *   2. tmux        — if tmux is installed and a session exists
+ *   3. SmartInjector — clipboard + notification fallback (cross-platform, manual paste)
  */
 
 const path = require('path');
@@ -10,9 +15,9 @@ const envPath = path.join(__dirname, '../../.env');
 require('dotenv').config({ path: envPath });
 const Imap = require('node-imap');
 const { simpleParser } = require('mailparser');
-const { spawn } = require('node-pty');
 const { existsSync, readFileSync, writeFileSync } = require('fs');
 const pino = require('pino');
+const PtyBridgeServer = require('./pty-bridge-server');
 
 // Configure logging
 const log = pino({
@@ -30,6 +35,9 @@ const log = pino({
 const SESS_PATH = process.env.SESSION_MAP_PATH || path.join(__dirname, '../data/session-map.json');
 const PROCESSED_PATH = path.join(__dirname, '../data/processed-messages.json');
 const SENT_MESSAGES_PATH = path.join(__dirname, '../data/sent-messages.json');
+
+// PTY Bridge Server (cross-platform injection — bridge-client.js connects here)
+const bridgeServer = new PtyBridgeServer(log);
 const ALLOWED_SENDERS = (process.env.ALLOWED_SENDERS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
 const PTY_POOL = new Map();
 let PROCESSED_MESSAGES = new Set();
@@ -214,179 +222,69 @@ function deduplicateCommand(command) {
     return command;
 }
 
-// Unattended remote command injection - tmux priority, smart fallback
+// Unattended remote command injection
+// Priority: 1. PTY bridge  2. tmux  3. SmartInjector (clipboard fallback)
 async function injectCommandRemote(token, command) {
     const sessions = loadSessions();
     const session = sessions[token];
-    
+
     if (!session) {
         log.warn({ token }, 'Session not found');
         return false;
     }
-    
+
     // Check if session has expired
     const now = Math.floor(Date.now() / 1000);
     if (session.expiresAt && session.expiresAt < now) {
         log.warn({ token }, 'Session expired');
         return false;
     }
-    
+
     try {
         log.info({ token, command }, 'Starting remote command injection');
-        
-        // Method 1: Prefer tmux unattended injection
+
+        // Method 1: PTY bridge (cross-platform — requires bridge-client.js running)
+        if (bridgeServer.connectionCount > 0) {
+            const bridgeResult = await bridgeServer.injectCommand(session.cwd, command);
+            if (bridgeResult) {
+                log.info({ token }, 'PTY bridge injection successful');
+                return true;
+            }
+            log.warn({ token }, 'PTY bridge injection failed, trying tmux');
+        }
+
+        // Method 2: tmux (macOS / Linux with tmux installed)
         const TmuxInjector = require('./tmux-injector');
         const tmuxSessionName = session.tmuxSession || 'claude-taskping';
         const tmuxInjector = new TmuxInjector(log, tmuxSessionName);
-        
+
         const tmuxResult = await tmuxInjector.injectCommandFull(token, command);
-        
+
         if (tmuxResult.success) {
             log.info({ token, session: tmuxResult.session }, 'Tmux remote injection successful');
             return true;
-        } else {
-            log.warn({ token, error: tmuxResult.error }, 'Tmux injection failed, trying smart fallback');
-            
-            // Method 2: Fall back to smart injector
-            const SmartInjector = require('./smart-injector');
-            const smartInjector = new SmartInjector(log);
-            
-            const smartResult = await smartInjector.injectCommand(token, command);
-            
-            if (smartResult) {
-                log.info({ token }, 'Smart injection fallback successful');
-                return true;
-            } else {
-                log.error({ token }, 'All remote injection methods failed');
-                return false;
-            }
         }
-        
+
+        log.warn({ token, error: tmuxResult.error }, 'Tmux injection failed, trying SmartInjector fallback');
+
+        // Method 3: SmartInjector — cross-platform clipboard + notification (manual paste)
+        const SmartInjector = require('./smart-injector');
+        const smartInjector = new SmartInjector(log);
+
+        const smartResult = await smartInjector.injectCommand(token, command);
+
+        if (smartResult) {
+            log.info({ token }, 'SmartInjector fallback succeeded (clipboard)');
+            return true;
+        }
+
+        log.error({ token }, 'All remote injection methods failed');
+        return false;
+
     } catch (error) {
         log.error({ error, token }, 'Failed to inject command remotely');
         return false;
     }
-}
-
-// Try automatic paste to active window
-async function tryAutoPaste(command) {
-    return new Promise((resolve) => {
-        // First copy command to clipboard
-        const { spawn } = require('child_process');
-        const pbcopy = spawn('pbcopy');
-        pbcopy.stdin.write(command);
-        pbcopy.stdin.end();
-        
-        pbcopy.on('close', (code) => {
-            if (code !== 0) {
-                resolve({ success: false, error: 'clipboard_copy_failed' });
-                return;
-            }
-            
-            // Execute AppleScript auto-paste
-            const autoScript = `
-            tell application "System Events"
-                set claudeApps to {"Claude", "Claude Code", "Terminal", "iTerm2", "iTerm"}
-                set targetApp to null
-                set targetName to ""
-                
-                repeat with appName in claudeApps
-                    try
-                        if application process appName exists then
-                            set targetApp to application process appName
-                            set targetName to appName
-                            exit repeat
-                        end if
-                    end try
-                end repeat
-                
-                if targetApp is not null then
-                    set frontmost of targetApp to true
-                    delay 0.8
-                    
-                    repeat 10 times
-                        if frontmost of targetApp then exit repeat
-                        delay 0.1
-                    end repeat
-                    
-                    if targetName is in {"Terminal", "iTerm2", "iTerm"} then
-                        keystroke "${command.replace(/"/g, '\\"')}"
-                        delay 0.3
-                        keystroke return
-                        return "terminal_typed"
-                    else
-                        keystroke "a" using command down
-                        delay 0.2
-                        keystroke "v" using command down
-                        delay 0.5
-                        keystroke return
-                        return "claude_pasted"
-                    end if
-                else
-                    return "no_target_found"
-                end if
-            end tell
-            `;
-            
-            const { exec } = require('child_process');
-            exec(`osascript -e '${autoScript}'`, (error, stdout, stderr) => {
-                if (error) {
-                    resolve({ success: false, error: error.message });
-                    return;
-                }
-                
-                const result = stdout.trim();
-                
-                switch(result) {
-                    case 'terminal_typed':
-                        resolve({ success: true, method: 'Terminal direct input' });
-                        break;
-                    case 'claude_pasted':
-                        resolve({ success: true, method: 'Claude app paste' });
-                        break;
-                    case 'no_target_found':
-                        resolve({ success: false, error: 'no_target_application' });
-                        break;
-                    default:
-                        resolve({ success: false, error: `unknown_result: ${result}` });
-                }
-            });
-        });
-    });
-}
-
-// Fallback to clipboard + strong reminder
-async function fallbackToClipboard(command) {
-    return new Promise((resolve) => {
-        // Copy to clipboard
-        const { spawn } = require('child_process');
-        const pbcopy = spawn('pbcopy');
-        pbcopy.stdin.write(command);
-        pbcopy.stdin.end();
-        
-        pbcopy.on('close', (code) => {
-            if (code !== 0) {
-                resolve(false);
-                return;
-            }
-            
-            // Send strong reminder notification
-            const shortCommand = command.length > 30 ? command.substring(0, 30) + '...' : command;
-            const notificationScript = `
-                display notification "🚨 Email command auto-copied! Please paste and execute in Claude Code immediately (Cmd+V)" with title "TaskPing Auto-Injection" subtitle "${shortCommand.replace(/"/g, '\\"')}" sound name "Basso"
-            `;
-            
-            const { exec } = require('child_process');
-            exec(`osascript -e '${notificationScript}'`, (error) => {
-                if (error) {
-                    log.warn({ error: error.message }, 'Failed to send notification');
-                } else {
-                    log.info('Strong reminder notification sent');
-                }
-                resolve(true);
-            });
-        });
-    });
 }
 
 // Handle email message
@@ -503,7 +401,12 @@ async function handleMailMessage(parsed) {
 function startImap() {
     // First load processed messages
     loadProcessedMessages();
-    
+
+    // Start PTY bridge server so bridge-client.js can connect
+    bridgeServer.start().catch((err) => {
+        log.warn({ err: err.message }, 'PTY bridge server failed to start — PTY bridge injection will be unavailable');
+    });
+
     log.info('Starting relay-pty service', {
         mode: 'pty',
         imapHost: process.env.IMAP_HOST,
