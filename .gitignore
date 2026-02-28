@@ -54,3 +54,6 @@ src/data/
 
 # Claude configuration (user-specific)
 CLAUDE.md
+
+# Git worktrees
+.worktrees/
